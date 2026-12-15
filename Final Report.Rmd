@@ -1,0 +1,403 @@
+---
+title: "Tropes and Themes in Films with High and Low Fanfiction Popularity"
+author: "Alex VanLaven"
+date: "`r Sys.Date()`"
+output: pdf_document
+urlcolor: blue
+---
+
+Github link: https://github.com/avanlav/sm727finalproject
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, 
+                      warning = FALSE, 
+                      message = FALSE)
+```
+
+```{r}
+library(tidyverse)
+library(quanteda)
+library(seededlda)
+#library(topicmodels)
+#library(lexicon)
+library(spacyr)
+library(knitr)
+library(kableExtra)
+
+film_wiki_plots <- read.csv("film_wiki_plots.csv")
+
+spacy_initialize(model = "en_core_web_sm")
+```
+
+```{r}
+film_wiki_plots <- film_wiki_plots |>
+  mutate(film_plot = str_split_i(film_plot, "Voice cast", 1),
+         plot_clean = str_replace_all(film_plot, 
+                                      "[^[[:alpha:]]]", 
+                                      " "))
+
+plot_corpus <- corpus(film_wiki_plots, 
+                      docid_field = "primaryTitle", 
+                      text_field = "plot_clean")
+
+pos_tags <- spacy_parse(plot_corpus, 
+                        pos = TRUE, 
+                        tag = FALSE,
+                        lemma = TRUE, 
+                        entity = TRUE)
+
+pos_no_names <- pos_tags |>
+  filter(pos != "PROPN", 
+         lemma != "s")
+
+plots_no_names <- film_wiki_plots |>
+  rowwise() |>
+  mutate(plot_no_name = paste(subset(pos_no_names, 
+                                     doc_id == primaryTitle)$lemma,
+                              collapse = " "))
+
+plot_corpus <- corpus(plots_no_names, 
+                      docid_field = "primaryTitle", 
+                      text_field = "plot_no_name")
+
+plot_tokens <- tokens(plot_corpus,
+                      what = "word", 
+                      remove_punct = TRUE, 
+                      remove_symbols = TRUE,
+                      remove_numbers = FALSE) |>      
+  tokens_tolower() |>
+  tokens_remove(stopwords("english"))
+
+dtm <- dfm(plot_tokens)
+```
+
+```{r}
+set.seed(4198765) # from random.org
+
+k_values <- seq(from = 2, to = 15, by = 1)
+divergence_scores <- numeric(length(k_values))
+perplexity_scores <- numeric(length(k_values))
+
+for (i in seq_along(k_values)) {
+  k <- k_values[i]
+  lda_model <- textmodel_lda(dtm, k)
+  divergence_scores[i] <- divergence(lda_model)
+  perplexity_scores[i] <- seededlda::perplexity(lda_model)
+}
+```
+
+
+
+
+
+## Introduction
+
+Fanfiction is a form of creative fandom where authors write fictional stories (fanworks) based on existing intellectual property (IP) copyrighted by someone else. The website Archive of Our Own (AO3) allows authors to freely share their fanworks with tags specifying the IP their stories are based on. This system allows fans to easily compare the popularity of various IPs, and [some people have noticed](https://www.reddit.com/r/FanFiction/comments/1lg52l6/what_fandoms_did_you_think_would_have_more/) that certain IPs inspire more or less fanfiction than what one might expect based on their general popularity.
+
+Differential popularity of certain IPs on AO3 may be related to what themes and tropes are present in those stories. AO3 users [tend towards certain demographics](https://archiveofourown.org/works/54011047/chapters/136726687) (especially female and LGBTQ identities), and are therefore more likely to be interested in media that is more popular among those demographics. Additionally, certain themes and tropes may be inherently more likely to inspire fanfiction. Therefore, this project seeks to answer the following question: How do themes and tropes differ between stories with high and low representation in fanfiction?
+
+I will answer this question by identifying topics in the English Wikipedia plot summaries of films with particularly high and low popularity on AO3 relative to their general popularity.
+
+
+
+
+## Data
+
+For a previous project, I created a dataset comprising information about 502 non-franchise films. This included the number of ratings each film had on IMDb, as well as the number of fanworks for that movie on the fanfiction website Archive of Our Own (AO3), as of December 2025. The IMDb ratings were downloaded from [IMDb’s Non-Commercial Datasets](https://data.imdb.com/non-commercial-datasets/), and the fanwork counts were obtained manually by copy-pasting the total number of works from the main page of each film’s fandom tag on AO3.
+
+The films used in this dataset are among those included in [a dataset of 1,172 film scripts](https://huggingface.co/datasets/IsmaelMousa/movies) downloaded from HuggingFace. This dataset was chosen for the previous project for ease of access to each film’s script, and the method used for selecting films for the original dataset is unknown. I then narrowed the sample to only include films with a corresponding AO3 tag, which filtered out franchise films, as well as films with no AO3 fanfiction at all. This was appropriate for the research purpose of the project I created this dataset for.
+
+For this project, I wanted to compare films with more and less fanfiction than would be expected based on the film’s general popularity. I used the number of ratings on IMDb as a proxy for the general popularity of the film. I then created a “fanfiction representation” variable for each film, calculated by dividing the number of fanworks by the number of IMDb ratings. I then took the 100 films with the lowest fanfiction representation and the 100 films with the highest fanfiction representation from this dataset as my sample for further analysis.
+
+The Wikipedia page corresponding to each film was retrieved using the [getwiki package](https://cran.r-project.org/web/packages/getwiki/vignettes/getwiki.html), which is a wrapper for Wikipedia’s API. The correct page was identified by trying up to three possible page titles, in increasing order of disambiguation: the film’s title by itself, the film’s title plus “film” in parentheses, and the film’s title plus its release year and “film” in parentheses (e.g. “Belle”, “Belle (film)”, and “Belle (2013 film”). If a page was retrieved, the beginning of the introduction was checked against Wikipedia’s standard format to ensure the page was correct. This was possible because most films’ pages start with the phrase “[Title] is a [release year] [nationality] [genre] film”, and the title and release year were known for each film in the sample. If the correct page was not retrieved, the next possible page title was searched for.
+
+In many cases, no page was retrieved due to rate limiting. I therefore separated the films whose Wikipedia pages had and had not been identified into separate datasets, and tried again to identify the correct page for each film whose page had not yet been found. This process was repeated until only 40 films’ pages had not been found; I then manually searched for each remaining film’s page on a browser to identify the correct title. In most of these cases, the page had not been found because its introduction did not match the standard format. Two films had to be removed from the sample because I could not differentiate between multiple films with the same title and release year. Another film was removed because I noticed that it had no plot summary.
+
+Once the correct title for each page was found, I again retrieved the page from Wikipedia, using the same method to get around the rate limits. The plot summary section was identified by removing any text before the first instance of the string “Plot”, then removing any text after the first instance of the string “Cast”. Any text after the first instance of the string “Voice cast” was then removed to accommodate animated films. This plot summary was saved for further analysis.
+
+
+
+## Analysis
+
+#### Preprocessing
+
+First, all non-alphabetical characters were removed from the plot summaries. Plot summaries were then tokenized using the [quanteda](https://quanteda.io/) package. Part-of-speech tagging was done using the [en_core_web_sm pipeline](https://spacy.io/models/en) from the [spacyr](https://spacyr.quanteda.io/articles/using_spacyr.html) package, and all proper nouns were removed. This was necessary to remove character names, which made initial results impossible to interpret. The remaining tokens were then pasted back together and tokenized again with quanteda. This was done because incorporating part-of-speech tags into the main analysis would have added additional complexity that was not necessary for this project. These tokens were then lemmatized to combine different forms of the same word. Finally, stop words were removed for ease of interpretation.
+
+
+#### Topic Modelling
+
+Latent Dirichlet Allocation was performed using the [seededlda](https://github.com/koheiw/seededlda) package. Rather than performing LDA on the high- and low-representation films separately, both sets of films’ plot summaries were included in the same corpus. This was to allow direct comparison between the distribution of the high- and low-representation films’ gamma probabilities of belonging to each topic. The number of topics was chosen primarily based on interpretability, informed by the divergence and perplexity scores from seededlda. The scree plots below indicate peaks in divergence at 8 and 11 topics, as well as a slight elbow in perplexity at 8 topics, and a sharp elbow in perplexity at 14 topics. Higher divergence indicates that the topics are more distinct, while lower perplexity indicates a better model fit. Therefore, I considered 8 and 11 topics as potential ideal numbers, as they had similarly high divergence, and I was not sure whether the decreased perplexity at 11 topics was worth the increase in complexity.
+
+```{r}
+tuning_data <- data.frame(k = k_values, 
+                          divergence = divergence_scores, 
+                          perplexity = perplexity_scores)
+
+ggplot(tuning_data |> pivot_longer(cols = c(divergence, 
+                                            perplexity), 
+                                   names_to = "metric", 
+                                   values_to = "value") |>
+         mutate(metric = str_to_title(metric)), 
+       aes(x = k, 
+           y = value)) + 
+  geom_line() +
+  geom_point(size = 2) + 
+  facet_wrap(~metric, 
+             scales = "free_y") + 
+  theme_bw() + 
+  labs(x = "Number of Topics", 
+       y = NULL)
+```
+
+I tried out both 8 and 11 topics, and attempted to identify each topic based on the 20 words with the highest beta probabilities and the 5 films with the highest gamma probabilities for each topic. This can be understood as each topic’s most representative words and films. I read the introductions of the representative films’ Wikipedia articles to get an idea of their genres and general plots, as I was not familiar with most of the films in the sample. It seemed that several of the 11 topics were very similar to each other, while some of the 8 topics seemed to combine multiple themes into one. I therefore tried 10 topics, but this did not improve the interpretability. I therefore decided to go with 8 topics, as combining multiple topics into one seemed more intuitive to me than separating one topic into several without an easy way to differentiate them. Furthermore, 8 topics is less likely to result in overfitting. Ultimately, the ease by which I could label the topics was used as the final measure for determining the ideal number of topics, as it is the most important to the aim of understanding how high- and low-fanfiction representation films differ in themes and tropes.
+
+
+```{r}
+final_k <- 8
+
+set.seed(6844780) # from random.org
+mod_final <- textmodel_lda(dtm, k = final_k)
+
+gamma_matrix <- rownames_to_column(as.data.frame(mod_final$theta))
+
+doc_assignments <- data.frame(
+  document = gamma_matrix$rowname, 
+  primary_topic = seededlda::topics(mod_final)
+)
+
+doc_assignments <- left_join(doc_assignments, 
+                             film_wiki_plots,
+                             by=join_by(document == primaryTitle))
+
+doc_assignments <- left_join(doc_assignments, 
+                             gamma_matrix, 
+                             by = join_by(document == rowname))
+```
+
+```{r}
+beta_matrix <- as.data.frame(t(mod_final$phi))
+beta_matrix$word <- rownames(beta_matrix)
+
+top_5_words_per_topic <- beta_matrix |>
+  pivot_longer(cols = c(1:final_k), 
+               names_to = "topic", 
+               values_to = "beta") |> 
+  mutate(topic = case_when(
+    topic == "topic1" ~ "Sports & Coming of Age", 
+    topic == "topic2" ~ "Sex", 
+    topic == "topic3" ~ "Transportation", 
+    topic == "topic4" ~ "Magic & Superheroes", 
+    topic == "topic5" ~ "Murder", 
+    topic == "topic6" ~ "Politics & Journalism", 
+    topic == "topic7" ~ "Drugs & Financial Crime", 
+    topic == "topic8" ~ "Other"
+  )) |>
+  group_by(topic) |>
+  slice_max(beta, 
+            n = 5, 
+            with_ties = FALSE) |>
+  ungroup()
+```
+
+```{r}
+top_3_films_per_topic <- doc_assignments |>
+  pivot_longer(cols = starts_with("topic"), 
+               names_to = "topic", 
+               values_to = "gamma") |>
+  mutate(topic = case_when(
+    topic == "topic1" ~ "Sports & Coming of Age", 
+    topic == "topic2" ~ "Sex", 
+    topic == "topic3" ~ "Transportation", 
+    topic == "topic4" ~ "Magic & Superheroes", 
+    topic == "topic5" ~ "Murder", 
+    topic == "topic6" ~ "Politics & Journalism", 
+    topic == "topic7" ~ "Drugs & Financial Crime", 
+    topic == "topic8" ~ "Other"
+  )) |>
+  mutate(film = paste(document, " (", startYear, ")", sep = "")) |>
+  group_by(topic) |>
+  slice_max(gamma, 
+            n = 3, 
+            with_ties = FALSE) |>
+  ungroup()
+```
+
+
+
+
+
+## Results
+
+The eight topics I identified were Sports & Coming of Age, Sex, Transportation, Magic & Superheroes, Murder, Politics & Journalism, Drugs & Financial Crime, and Other. The Transportation topic primarily involves non-car vehicles, such as airplanes, trains, ships, submaries, and spaceships. The Other topic is most represented by romance films, but was labeled as "Other" rather than "Romance" because of the high representation across most films, as well as high representation in films without romance, such as Coraline. Romance movies having the highest representation in Other may simply be due to a lack of other, more specific themes. The five most representative words and three most representative films for each topic are provided in the table below.
+
+```{r}
+word_summary_table <- top_5_words_per_topic |>
+  group_by(topic) |>
+  summarise(topic_words = paste(word, collapse = ", "))
+
+film_summary_table <- top_3_films_per_topic |>
+  group_by(topic) |>
+  summarise(topic_films = paste(film, collapse = ", "))
+
+topic_summary_table <- word_summary_table |>
+  left_join(film_summary_table) |>
+  rename(Topic = topic, 
+         Words = topic_words, 
+         Films = topic_films)
+
+kable(topic_summary_table, "latex") |> 
+  row_spec(0,bold=TRUE) |>
+  kable_styling(latex_options = "striped", 
+                full_width = TRUE)
+```
+
+&nbsp;
+
+#### Topic Probability vs. Fanfiction Representation
+
+The stripplot below compares the probability of each topic between films with high and low representation in fanfiction. Each point represents one film's gamma probability of belonging to a certain topic. Green represents films with high representation on AO3, while orange represents films with low representation on AO3. The horizontal line represents the mean for that representation level (high or low).
+
+```{r}
+film_topics <- doc_assignments |>
+  rename(primaryTitle = document) |>
+  select(primaryTitle, 
+         fic_pop_label, 
+         startYear, 
+         numVotes, 
+         total_fics, 
+         fanfic_popularity, 
+         topic1, 
+         topic2, 
+         topic3, 
+         topic4, 
+         topic5, 
+         topic6, 
+         topic7, 
+         topic8) |>
+  pivot_longer(
+    cols = starts_with("topic"), 
+    names_to = "topic", 
+    values_to = "probability"
+  ) |>
+  mutate(topic = case_when(
+    topic == "topic1" ~ "Sports & Coming of Age", 
+    topic == "topic2" ~ "Sex", 
+    topic == "topic3" ~ "Transportation", 
+    topic == "topic4" ~ "Magic & Superheroes", 
+    topic == "topic5" ~ "Murder", 
+    topic == "topic6" ~ "Politics & Journalism", 
+    topic == "topic7" ~ "Drugs & Financial Crime", 
+    topic == "topic8" ~ "Other"
+  ), 
+  fic_pop_label = case_when(
+    fic_pop_label == "low" ~ "Low", 
+    fic_pop_label == "high" ~ "High"
+  ))
+  
+```
+
+```{r, fig.width = 10, fig.height = 5}
+ggplot(film_topics, 
+       aes(y = probability, 
+           x = fic_pop_label, 
+           color = fic_pop_label, 
+           fill = fic_pop_label)) + 
+  facet_wrap(~topic, 
+             ncol = 4) +
+  geom_crossbar(stat = "summary", 
+                fun = "mean", 
+                linewidth = 0.5,
+                show.legend = FALSE) +
+  geom_jitter(alpha = 0.25, 
+              show.legend = FALSE, 
+              width = 0.25, 
+              height = 0) + 
+  labs(x = "Fanfiction Representation", 
+       y = "Probability", 
+       title = "Topic Probabilities Between Films with High and Low Representation on AO3") + 
+  theme_bw() +
+  scale_color_manual(values = rgb(red = c(27, 217), 
+                                  green = c(158, 95), 
+                                  blue = c(119,2), 
+                                  alpha = 100, 
+                                  maxColorValue = 255))
+# colors from RColorBrewer
+ #1B9E77
+ #D95F02
+```
+
+&nbsp;
+
+The following table summarizes this result, providing the means for each group, as well as the difference (high representation minus low representation) and a 95% confidence interval for that difference. Confidence intervals that do not include zero indicate a significant difference in the mean probability between high- and low-representation films at the $\alpha=0.05$ level. These results suggest that films with high representation on AO3 are significantly more likely to involve Magic & Superheroes and significantly less likely to involve the Drugs & Financial Crime and Other topics than films with low representation on AO3. No significant difference was found for the Murder, Politics & Journalism, Sex, Sports & Coming of Age, and Transportation topics.
+
+```{r}
+film_topic_summary <- film_topics |> 
+  group_by(topic, fic_pop_label) |>
+  summarise(n = n(), 
+            mu = mean(probability), 
+            s2 = var(probability)) |>
+  pivot_wider(names_from = fic_pop_label, 
+              values_from = c(n, 
+                              mu, 
+                              s2)) |>
+  mutate(diff_mu = mu_High - mu_Low, 
+         se = sqrt((s2_High/n_High) + (s2_Low/n_Low)), 
+         t_crit = qt(0.975, df = n_High + n_Low - 2), 
+         CI_lower = diff_mu - (se * t_crit), 
+         CI_upper = diff_mu + (se * t_crit), 
+         CI_pretty = paste("[", 
+                           as.character(round(CI_lower, 
+                                              digits = 2)), 
+                           ", ", 
+                           as.character(round(CI_upper, 
+                                              digits = 2)), 
+                           "]", 
+                           sep = "",
+                           collapse = "")) |>
+  dplyr::select(c(topic, 
+                  mu_High, 
+                  mu_Low, 
+                  diff_mu, 
+                  CI_pretty))
+
+kable(film_topic_summary, 
+      mode = "latex", 
+      col.names = c("Topic", 
+                    "High Representation (Mean)", 
+                    "Low Representation (Mean)", 
+                    "Difference (High - Low)", 
+                    "Difference (95% Confidence Interval)"), 
+      digits = 2) |> 
+  row_spec(0, bold=TRUE) |>
+  kable_styling(latex_options = "striped", 
+                full_width = TRUE)
+```
+
+
+
+
+## Discussion
+
+Overall, these results suggest that films with more fanfiction than expected tend to involve more magic and superheroes, while films with less fanfiction than expected tend to involve more drugs and financial crime. This may be a result of the demographics of AO3 users; perhaps young adults, women, and LGBTQ people are more interested in fantasy movies, while other demographics such as older people and men are more interested in movies about drug trafficking and white-collar crime. It could also be that fantasy settings inspire more fanfiction than grounded, real-world settings.
+
+Additionally, high-fanfiction representation films tend to involve fewer plot elements that do not easily fit into one of the topics identified. This may be due to the high representation of romance films in the Other topic. A lot of fanfiction involves "shipping", or portraying romantic relationships between characters who are not depicted as being in a relationship in the original media. Romance films tend to have less focus on non-romantic relationships that inspire shipping, and likely inspire less fanfiction as a result.
+
+A major limitation of this analysis is that it is restricted to non-franchise films. While standalone films are easier to analyze due to their simplicity, they are only a fraction of all the IPs that inspire fanfiction. Most popular fandoms center around large film franchises, TV series, book series, and video games. Fans likely interact with these more complex IPs in different ways from standalone films. Therefore, while these findings may apply to other forms of media as well, this can hardly be guaranteed.
+
+Furthermore, this dataset is not a random sample of films. The method by which the original sample of film scripts was selected is unknown, so we cannot generalize findings to all standalone films. I also narrowed the sample to only include films with at least one associate work on AO3, which removes any films that did not inspire any fanfiction at all. However, this also means that the films in this sample are at least somewhat popular. 
+
+A final limitation is that we cannot make any causal conclusions from this analysis. This project uses fanfiction representation as the independent variable and topic probability as the dependent variable, whereas in reality the film's topics come first, and the fanfiction second. Also, we do not know whether the differences in topic probability between high- and low-fanfiction representation films are because of differences in which films are more popular among the demographics that tend to use AO3 more, differences in which themes inspire more fanfiction, differences in other variables correlated with topic (such as a film's age or quality), or a combination of these.
+
+Further research could look at different types of media and/or use a different study design to address some of these limitations. It may seem unneccessary, as fanfiction is generally considered to have minimal impact on society, and more consequential topics probably deserve more focus. However, the question of what types of stories inspire more fanfiction may be of interest to storytellers. Fanfiction is becoming increasingly popular and visible in the media landscape, and it may help with word-of-mouth marketing for new IPs. For example, people might be more likely to go out and watch a new movie if they know they'll be able to read fanfiction about it afterward. Therefore, storytellers might want to consider including themes and tropes that inspire more fanfiction, as this could help increase their audience in the long run.
+
+
+
+
+
+
+
+
+
+
+
+

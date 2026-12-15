@@ -1,0 +1,251 @@
+---
+title: "Web Scraping"
+author: "Alex VanLaven"
+date: "`r Sys.Date()`"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, 
+                      eval = FALSE)
+```
+
+```{r}
+library(tidyverse)
+library(getwiki)
+
+film_fanfic_df <- read.csv("film_fanfic_df.csv") |> 
+  select(c(primaryTitle, 
+           startYear, 
+           numVotes, 
+           total_fics))  |>
+  filter(total_fics > 0) |>        # already filtered previously
+                                   # but somehow one got through
+  mutate(fanfic_popularity = total_fics/numVotes)
+```
+
+```{r}
+high_low_pop <- bind_rows(low = film_fanfic_df |>
+                            arrange(fanfic_popularity) |>
+                            head(100), 
+                          high = film_fanfic_df  |>
+                            arrange(desc(fanfic_popularity)) |>
+                            head(100), 
+                      .id = "fic_pop_label")
+
+high_low_pop <- high_low_pop |>
+  rowwise() |>
+  mutate(altTitle1 = paste0(primaryTitle, " (film)", 
+                           collapse = ""), 
+         altTitle2 = paste0(primaryTitle, 
+                           " (", 
+                           as.character(startYear), 
+                           " film)", 
+                           collapse = ""))
+```
+
+
+Searching Wikipedia
+
+```{r}
+right_page <- function(title, startYear, page_title_try){
+  page_try <- tryCatch({get_wiki(page_title_try)}, 
+                       error = function(msg){return(FALSE)})
+  
+  Sys.sleep(1)
+  
+  ideal_beginning <- paste0(title, 
+                            " is a ", 
+                            as.character(startYear), 
+                            collapse = "")
+  ideal_begin_length <- nchar(ideal_beginning)
+  
+  if (str_sub(page_try, 
+              start = 1L, 
+              end = ideal_begin_length) == ideal_beginning){
+    return(TRUE)
+  } else {
+    return(FALSE)
+  }
+}
+
+get_page_title <- function(primaryTitle, startYear, altTitle1, altTitle2){
+  if (right_page(primaryTitle, startYear, primaryTitle)){
+    page_title <- primaryTitle
+  } else if (right_page(primaryTitle, startYear, altTitle1)){
+    page_title <- altTitle1
+  } else if (right_page(primaryTitle, startYear, altTitle2)){
+      page_title <- altTitle2
+    } else {
+      return("Page not found")
+    }
+  
+  return(page_title)
+}
+
+high_low_pop <- high_low_pop |>
+  rowwise() |>
+  mutate(wiki_page_title = get_page_title(primaryTitle, 
+                                          startYear, 
+                                          altTitle1, 
+                                          altTitle2))
+```
+
+```{r}
+pages_found <- high_low_pop |>
+  filter(wiki_page_title != "Page not found")
+
+pages_not_found <- high_low_pop |>
+  filter(wiki_page_title == "Page not found")
+```
+
+
+I repeated the code chunk below until there were only 40 pages not found.
+
+```{r}
+pages_not_found <- pages_not_found |>
+  rowwise() |>
+  mutate(wiki_page_title = get_page_title(primaryTitle, 
+                                          startYear, 
+                                          altTitle1, 
+                                          altTitle2))
+
+pages_found <- bind_rows(pages_found, 
+                         pages_not_found |>
+                           filter(wiki_page_title != "Page not found"))
+
+pages_not_found <- pages_not_found |>
+  filter(wiki_page_title == "Page not found")
+```
+
+Manually adding pages:
+
+```{r}
+manual_titles_primary <- c("I Am Sam", "Rust and Bone", "Airplane!", 
+                           "The Ugly Truth", "The Big Blue", "Witness", 
+                           "Blue Valentine", "Thunderheart", "Tenet", 
+                           "Perfect Creature",     # year off by 1
+                           "Drive Angry")
+
+manual_titles_alt1 <- c("Glengarry Glen Ross", "Precious", "Win Win", 
+                        "Pi", "Ed Wood", "TMNT", "The Devil Wears Prada", 
+                        "Pitch Black", "Constantine", "Speed Racer", 
+                        "The Martian", "Dogma", "Arsenic and Old Lace", 
+                        "The Hunt for Red October", "New York Minute")
+
+manual_titles_alt2 <- c("American Beauty", "Labyrinth", "Coco", "Priest", 
+                        "Legend", "The Saint", "Shallow Grave", 
+                        "Dark City", "Belle", "Mirrors")
+
+manual_titles_exclude <- c("Black Rain",       # multiple films same year
+                           "Chaos",            # multiple films same year
+                           "Les Miserables"    # no plot summary
+                           ) 
+
+manual_titles_other <- data.frame(
+  primaryTitle = c("Mrs. Brown"), 
+  wiki_page_title = c("Mrs Brown")
+)
+```
+
+```{r}
+wiki_pages <- bind_rows(pages_found, 
+                        
+                        pages_not_found |>
+                          filter(primaryTitle %in% manual_titles_primary) |>
+                          rowwise() |>
+                          mutate(wiki_page_title = primaryTitle), 
+                        
+                        pages_not_found |>
+                          filter(primaryTitle %in% manual_titles_alt1) |>
+                          rowwise() |>
+                          mutate(wiki_page_title = altTitle1), 
+                        
+                        pages_not_found |>
+                          filter(primaryTitle %in% manual_titles_alt2) |>
+                          rowwise() |>
+                          mutate(wiki_page_title = altTitle2), 
+                        
+                        pages_not_found |>
+                          select(-wiki_page_title) |>
+                          inner_join(manual_titles_other)
+                          ) |>
+  select(primaryTitle, 
+         wiki_page_title)
+```
+
+```{r}
+get_film_plot <- function(wiki_page_title) {
+  page_text <- tryCatch({get_wiki(wiki_page_title)}, 
+                       error = function(msg){return(FALSE)})
+  
+  Sys.sleep(1)
+  
+  if (is.character(page_text)){
+    after_plot <- str_split_i(page_text, "Plot", 2)
+      return(str_split_i(after_plot, "Cast", 1))
+  } else {
+    return("Error")
+  }
+}
+```
+
+```{r}
+wiki_pages <- wiki_pages |>
+  rowwise() |>
+  mutate(film_plot = get_film_plot(wiki_page_title))
+```
+
+```{r}
+wiki_pages_found <- wiki_pages |>
+  filter(film_plot != "Error")
+
+wiki_pages_not_found <- wiki_pages |>
+  filter(film_plot == "Error")
+```
+
+Repeated chunk below until wiki_pages_not_found had zero length
+
+```{r}
+wiki_pages_not_found <- wiki_pages_not_found |>
+  rowwise() |>
+  mutate(film_plot = get_film_plot(wiki_page_title))
+
+wiki_pages_found <- bind_rows(wiki_pages_found, 
+                              wiki_pages_not_found |>
+                                filter(film_plot != "Error"))
+
+wiki_pages_not_found <- wiki_pages_not_found |>
+  filter(film_plot == "Error")
+```
+
+
+```{r}
+film_wiki_plots <- high_low_pop |>
+  select(-wiki_page_title) |>
+  left_join(wiki_pages_found)
+
+fixed_mistakes <- data.frame(
+  primaryTitle = c("Blue Valentine", 
+                   "Witness"), 
+  wiki_page_title = c("Blue Valentine (film)", 
+                      "Witness (1985 film)"), 
+  film_plot = c(get_film_plot("Blue Valentine (film)"), 
+                get_film_plot("Witness (1985 film)"))) |>
+  left_join(high_low_pop |>
+              select(-wiki_page_title))
+
+film_wiki_plots <- bind_rows(film_wiki_plots, fixed_mistakes) |>
+  drop_na(film_plot) |>
+  select(-c(altTitle1, altTitle2))
+```
+
+```{r}
+# Commented to prevent accidental overwriting
+#write_csv(film_wiki_plots, "film_wiki_plots.csv")
+```
+
+
+
+
+

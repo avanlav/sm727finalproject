@@ -1,0 +1,1281 @@
+---
+title: "Topic Modelling"
+author: "Alex VanLaven"
+date: "`r Sys.Date()`"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+library(tidyverse)
+library(quanteda)
+library(seededlda)
+library(topicmodels)
+library(lexicon)
+library(spacyr)
+
+film_wiki_plots <- read.csv("film_wiki_plots.csv")
+
+spacy_initialize(model = "en_core_web_sm")
+```
+
+```{r}
+film_wiki_plots <- film_wiki_plots |>
+  mutate(film_plot = str_split_i(film_plot, "Voice cast", 1),
+         plot_clean = str_replace_all(film_plot, 
+                                      "[^[[:alpha:]]]", 
+                                      " "))
+
+plot_corpus <- corpus(film_wiki_plots, 
+                      docid_field = "primaryTitle", 
+                      text_field = "plot_clean")
+
+pos_tags <- spacy_parse(plot_corpus, 
+                        pos = TRUE, 
+                        tag = FALSE,
+                        lemma = TRUE, 
+                        entity = TRUE)
+
+pos_no_names <- pos_tags |>
+  filter(pos != "PROPN", 
+         lemma != "s")
+  #filter(! entity %in% c("PERSON_B", "PERSON_I", "NORP"))
+
+plots_no_names <- film_wiki_plots |>
+  rowwise() |>
+  mutate(plot_no_name = paste(subset(pos_no_names, 
+                                     doc_id == primaryTitle)$lemma,
+                              collapse = " "))
+
+plot_corpus <- corpus(plots_no_names, 
+                      docid_field = "primaryTitle", 
+                      text_field = "plot_no_name")
+
+plot_tokens <- tokens(plot_corpus,
+                      what = "word", 
+                      remove_punct = TRUE, 
+                      remove_symbols = TRUE,
+                      remove_numbers = FALSE) |>      
+  tokens_tolower() |>
+  tokens_remove(stopwords("english"))
+
+dtm <- dfm(plot_tokens)
+```
+
+
+```{r}
+table(pos_tags$entity)
+```
+
+
+
+
+
+```{r}
+set.seed(4198765) # from random.org
+
+k_values <- seq(from = 2, to = 20, by = 1)
+divergence_scores <- numeric(length(k_values))
+perplexity_scores <- numeric(length(k_values))
+
+for (i in seq_along(k_values)) {
+  k <- k_values[i]
+  cat("Testing k =", k, "...\n")
+  lda_model <- textmodel_lda(dtm, k)
+  divergence_scores[i] <- divergence(lda_model)
+  perplexity_scores[i] <- seededlda::perplexity(lda_model)
+}
+```
+
+```{r}
+tuning_data <- data.frame(k = k_values, 
+                          divergence = divergence_scores, 
+                          perplexity = perplexity_scores)
+
+ggplot(pivot_longer(tuning_data, 
+                    cols = c(divergence, perplexity), 
+                    names_to = "metric", 
+                    values_to = "value"), 
+       aes(x = k, 
+           y = value)) + 
+  geom_line() +
+  geom_point(size = 2) + 
+  facet_wrap(~metric, 
+             scales = "free_y") + 
+  theme_bw() + 
+  labs(x = "Number of Topics", 
+       y = NULL)
+```
+
+
+## Eight Topics
+
+Let's try 8.
+
+```{r}
+final_k <- 8
+
+set.seed(6844780) # from random.org
+mod_final <- textmodel_lda(dtm, k = final_k)
+
+gamma_matrix <- rownames_to_column(as.data.frame(mod_final$theta))
+
+doc_assignments <- data.frame(
+  document = gamma_matrix$rowname, 
+  primary_topic = seededlda::topics(mod_final)
+)
+
+doc_assignments <- left_join(doc_assignments, 
+                             film_wiki_plots,
+                             by=join_by(document == primaryTitle))
+
+doc_assignments <- left_join(doc_assignments, 
+                             gamma_matrix, 
+                             by = join_by(document == rowname))
+```
+
+```{r}
+table(doc_assignments$primary_topic)
+```
+
+8 makes more sense than 11 because each topic is the primary topic of at least two films. But does this matter? We're not trying to find the primary topic.
+
+```{r}
+beta_matrix <- as.data.frame(t(mod_final$phi))
+beta_matrix$word <- rownames(beta_matrix)
+
+top_10_words_per_topic <- beta_matrix |>
+  pivot_longer(cols = c(1:final_k), 
+               names_to = "topic", 
+               values_to = "beta") |>
+  group_by(topic) |>
+  slice_max(beta, 
+            n = 10, 
+            with_ties = FALSE) |>
+  ungroup()
+
+top_10_words_per_topic
+```
+
+
+
+
+
+
+
+
+
+```{r}
+top_10_films_per_topic <- doc_assignments |>
+  pivot_longer(cols = starts_with("topic"), 
+               names_to = "topic", 
+               values_to = "gamma") |>
+  group_by(topic) |>
+  slice_max(gamma, 
+            n = 10, 
+            with_ties = FALSE) |>
+  ungroup()
+
+top_10_films_per_topic |> select(c(document, topic, film_plot))
+```
+
+
+
+
+
+This (eight topics) seems to be making sense. Let's explore in more detail.
+
+
+```{r}
+table(doc_assignments$primary_topic)
+```
+
+Distribution across films
+
+```{r}
+ggplot(doc_assignments |>
+         pivot_longer(cols = starts_with("topic"), 
+                      names_to = "topic", 
+                      values_to = "probability"), 
+       aes(x = topic, 
+           y = probability)) + 
+  geom_boxplot()
+```
+
+
+
+
+
+Top 20 words per topic
+
+```{r}
+top_20_words_per_topic <- beta_matrix |>
+  pivot_longer(cols = c(1:final_k), 
+               names_to = "topic", 
+               values_to = "beta") |>
+  group_by(topic) |>
+  slice_max(beta, 
+            n = 20, 
+            with_ties = FALSE) |>
+  ungroup()
+```
+
+
+Topic 1: Coming of age? Sports? Family?
+
+```{r}
+top_20_words_per_topic |> filter(topic == "topic1")
+```
+
+```{r}
+top_10_films_per_topic |> filter(topic == "topic1") |> head(5)
+```
+
+Descriptions from introduction of Wikipedia pages:
+
+The Sandlot: "a coming-of-age sports comedy film [...] It tells the story of a diverse group of young baseball players during Summer 1962."
+
+Moneyball: "biographical sports drama film[...] an account of the Oakland Athletics baseball team's 2002 season and their general manager Billy Beane's attempts to assemble a competitive team with half (or even a third) as much money as his rivals. Moneyball follows Beane and his deputy Peter Brand as they scout the major leagues for undervalued talent by taking a sophisticated sabermetric approach to scouting and analyzing players, triggering skepticism and resentment within the baseball community."
+
+The Breakfast Club: "coming-of-age comedy-drama film[...] The film tells the story of five teenagers from different high school cliques who serve a Saturday detention overseen by their authoritarian vice principal."
+
+The Fighter: "biographical sports drama film[...] The film centers on the lives of professional boxer Micky Ward (Wahlberg) and his older half-brother and former boxer Dicky Eklund (Bale)."
+
+Warrior: "martial arts sports drama film[...] two estranged brothers whose entrance into a mixed martial arts tournament makes them come to terms with their lives and each other."
+
+
+
+
+
+Topic 2: potentially violent romance?
+
+```{r}
+top_20_words_per_topic |> filter(topic == "topic2")
+```
+
+```{r}
+top_10_films_per_topic |> filter(topic == "topic2") |> head(5)
+```
+
+Crash: "psychological erotic thriller film[...] it follows a film producer who, after surviving a car crash, becomes involved with a group of symphorophiliacs who are aroused by car crashes and tries to rekindle his sexual relationship with his wife."
+
+Mrs Brown: "historical drama film[...] The story concerns a recently widowed Queen Victoria and her relationship with a Scottish servant, John Brown, a trusted servant of her deceased husband, and the subsequent uproar it provoked. Brown had served Victoria's Prince Consort, Prince Albert; Victoria's Household thought Brown might help the Queen who had remained in mourning since the Prince Consort's death in 1861."
+
+Arsenic and Old Lace: "screwball black comedy crime film"
+
+Chasing Amy: "romantic comedy-drama[...] the film is about a male comic artist (Affleck) who falls in love with a lesbian (Adams), to the displeasure of his best friend (Lee)."
+
+Lost Highway: "surrealist neo-noir horror film[...] It follows a man who receives unmarked VHS tapes showing footage of his home before he is abruptly arrested for his wife's murder, at which point he mysteriously disappears and is replaced by a young man leading a different life."
+
+
+
+
+
+
+Topic 3: Sea or space travel
+
+```{r}
+top_20_words_per_topic |> filter(topic == "topic3")
+```
+
+```{r}
+top_10_films_per_topic |> filter(topic == "topic3") |> head(5)
+```
+
+Broken Arrow: "action film[...] The plot follows the theft of two American nuclear weapons, and the attempts of U.S. military authorities to recover them."
+
+Lost in Space: "science fiction action-adventure film[...] The film focuses on the Robinson family, who undertake a voyage to a nearby star system to begin large-scale emigration from a soon-to-be uninhabitable Earth, but are thrown off course by a saboteur and must try to find their way home."
+
+Sphere: "science fiction psychological thriller film[...] The film centers on a large mysterious underwater object discovered by Navy divers."
+
+The Hunt for Red October: "submarine spy thriller film[...] The story is set during the late Cold War era and involves a rogue Soviet naval captain who wishes to defect to the United States with his officers and the Soviet Navy's newest and most advanced ballistic missile submarine, a fictional improvement on the Soviet Typhoon-class submarine. A CIA analyst correctly deduces his motive and must prove his theory before a violent confrontation between the Soviet Red Fleet and the United States Navy spirals out of control."
+
+Master and Commander: "epic period war-drama film[...] 
+
+
+
+
+Topic 4: magic/superheroes
+
+```{r}
+top_20_words_per_topic |> filter(topic == "topic4")
+```
+
+```{r}
+top_10_films_per_topic |> filter(topic == "topic4") |> head(5)
+```
+
+Legend: "epic dark fantasy adventure film[...] The film revolves around Jack, a pure being[N 1] who must stop the Lord of Darkness who plots to cover the world with eternal night."
+
+Constantine: "superhero horror film[...] The film stars Keanu Reeves as John Constantine, a cynical exorcist with the ability to perceive and communicate with half-angels and half-demons in their true forms and to travel between Earth and Hell."
+
+Supergirl: "superhero film[...]"
+
+TMNT: "animated superhero film[...] In the film, after having grown apart following the final defeat of their arch-enemy, the Shredder, the four Turtles — Leonardo, Raphael, Donatello, and Michelangelo (voiced respectively by James Arnold Taylor, Nolan North, Mitchell Whitfield, and Mikey Kelley) — are set to reunite and overcome their faults to save the world from evil ancient creatures."
+
+Willow: "fantasy adventure film[...] Davis portrays aspiring magician Willow Ufgood, who teams up with disaffected warrior Madmartigan (Kilmer) to protect young baby princess Elora Danan from evil queen Bavmorda (Marsh)."
+
+
+
+
+Topic 5: murder
+
+```{r}
+top_20_words_per_topic |> filter(topic == "topic5")
+```
+
+```{r}
+top_10_films_per_topic |> filter(topic == "topic5") |> head(5)
+```
+
+Inglourious Basterds: "black comedy film[...] The film tells an alternate history story of two converging plots to assassinate Nazi Germany's leadership at a Paris cinema—one through a British operation largely carried out by a team of Jewish American soldiers led by First Lieutenant Aldo Raine (Pitt), and another by French Jewish cinema proprietor Shosanna Dreyfus (Laurent) who seeks to avenge her murdered family. Both are pitted against Hans Landa (Waltz), an SS colonel with a fearsome reputation."
+
+The Three Musketeers: "action-adventure comedy film[...] It recounts the adventures of d'Artagnan on his quest to join the three title characters in becoming a musketeer."
+
+Hotel Rwanda: "biographical historical drama film[...] The film depicts Rusesabagina's efforts to save the lives of his family and more than 1,500 other refugees by providing them with shelter in the besieged Hôtel des Mille Collines during the Rwandan genocide, which occurred during the spring of 1994.[5] Hotel Rwanda explores genocide, political corruption, and the repercussions of violence."
+
+Reservoir Dogs: "heist film[...] diamond thieves whose heist of a jewelry store goes terribly wrong."
+
+Tinker Tailor Soldier Spy: "Cold War spy film[...] It is set in London in the early 1970s and follows the hunt for a Soviet double agent at the top of the British secret service."
+
+
+
+
+
+Topic 6: celebrity/politics/journalism
+
+```{r}
+top_20_words_per_topic |> filter(topic == "topic6")
+```
+
+```{r}
+top_10_films_per_topic |> filter(topic == "topic6") |> head(5)
+```
+
+The American President: "political romantic comedy drama film[...] It stars Michael Douglas as President Andrew Shepherd, a widower who pursues a romantic relationship with Sydney Ellen Wade (Annette Bening), an environmental lobbyist who has just moved to Washington, D.C."
+
+In the Loop: "satirical dark comedy film[...] It is a spin-off from Iannucci's television series The Thick of It (2005–12), and satirises British–American politics, in particular the invasion of Iraq."
+
+The Insider: "biographical thriller film[...] A fictionalized account of a true story, it centers on the controversial 60 Minutes segment about Jeffrey Wigand, a whistleblower in the tobacco industry,[3] covering his and CBS producer Lowell Bergman's struggles as they defend his testimony against efforts to discredit and suppress it by CBS and Wigand's former employer."
+
+Pi: "conceptual psychological thriller film[...] The story focuses on a mathematician with an obsession to find underlying complete order in the real world and contrasting two seemingly irreconcilable entities: the imperfect irrationality of humanity and the rigor and regularity of mathematics, specifically number theory.[7] The film explores themes of religion, mysticism, and the relationship of the universe to mathematics."
+
+Ed Wood: "biographical film[...] The film concerns the period in Wood's life when he made his best-known films as well as his relationship with actor Bela Lugosi"
+
+
+
+
+Topic 7: nonviolent crime
+
+```{r}
+top_20_words_per_topic |> filter(topic == "topic7")
+```
+
+```{r}
+top_10_films_per_topic |> filter(topic == "topic7") |> head(5)
+```
+
+A Most Violent Year: "crime drama film[...] It stars Oscar Isaac as a fuel supplier who tries to adhere to his own moral compass amid the rampant violence, corruption and decay that threaten his family and business."
+
+Hackers: "crime thriller film[...] The film follows a group of high school hackers and their involvement in an attempted theft."
+
+Dallas Buyers Club: "biographical drama film[...] The film tells the story of Ron Woodroof (Matthew McConaughey), a cowboy diagnosed with AIDS in the mid-1980s, a time when both the cause and the treatment of HIV/AIDS were poorly understood and its sufferers subject to stigma. As part of an ongoing experimental AIDS treatment movement, Woodroof smuggles unapproved pharmaceutical drugs into Texas to treat his symptoms. Here, he distributes them to fellow people with AIDS by establishing the "Dallas Buyers Club", all the while facing opposition from the Food and Drug Administration (FDA)."
+
+Glengarry Glen Ross: "drama film[...] The film depicts two days in the lives of four real-estate salesmen and their increasing desperation when the corporate office sends a motivational trainer with the threat that all but the top two salesmen will be fired within one week."
+
+Philadelphia: "legal drama film[...] Filmed on location in its namesake city, it tells the story of attorney Andrew Beckett (Hanks) who comes to ask a personal injury attorney, Joe Miller (Washington), to help him sue his former law firm, who fired him after discovering he was gay and that he had AIDS."
+
+
+
+
+Topic 8: Other (potentially romance?)
+
+```{r}
+top_20_words_per_topic |> filter(topic == "topic8")
+```
+
+```{r}
+top_10_films_per_topic |> filter(topic == "topic8")
+```
+
+At First Sight: "romantic drama film"
+
+Blue Valentine: "romantic drama film[...] the film follows the dysfunctional relationship between Dean (Gosling) and Cindy (Williams) as they struggle to raise their daughter, juxtaposing the beginnings of their romance with the eventual decline of their marriage several years later."
+
+Jane Eyre: "romantic gothic drama film"
+
+The Family Man: "romantic fantasy comedy-drama film"
+
+Leaving Las Vegas: "romantic drama film[...] Nicolas Cage stars as a suicidal alcoholic in Los Angeles who, having lost his family and been recently fired, has decided to move to Las Vegas and drink himself to death. Once there, he develops a romantic relationship with a prostitute (Elisabeth Shue)."
+
+Analyze This: "crime comedy film[...] It follows a crisis-stricken mafioso (Robert De Niro) who solicits the assistance of a reluctant psychiatrist (Billy Crystal)."
+
+The Ugly Truth: "romantic comedy film[...] Polar opposites, producer Abby Richter and sexist TV presenter Mike Chadway must work together on his misogynistic morning show segment on modern relationships, resulting in unexpected chemistry between them."
+
+I Am Sam: "drama film"
+
+The Invention of Lying: "romantic fantasy comedy film[...] The film stars Gervais as the first human with the ability to lie in a world where people can only tell the truth."
+
+Coraline: "stop motion animated dark fantasy[...] The film tells the story of a young girl named Coraline Jones (Fanning) who discovers an idealized alternate universe behind a secret door in her new home, unaware that it contains something dark and sinister."
+
+
+
+
+
+
+## Eleven Topics
+
+```{r}
+final_k <- 11
+
+set.seed(6844780) # from random.org
+mod_final <- textmodel_lda(dtm, k = final_k)
+
+gamma_matrix <- rownames_to_column(as.data.frame(mod_final$theta))
+
+doc_assignments <- data.frame(
+  document = gamma_matrix$rowname, 
+  primary_topic = seededlda::topics(mod_final)
+)
+
+doc_assignments <- left_join(doc_assignments, 
+                             film_wiki_plots,
+                             by=join_by(document == primaryTitle))
+
+doc_assignments <- left_join(doc_assignments, 
+                             gamma_matrix, 
+                             by = join_by(document == rowname))
+```
+
+```{r}
+table(doc_assignments$primary_topic)
+```
+
+
+
+```{r}
+beta_matrix <- as.data.frame(t(mod_final$phi))
+beta_matrix$word <- rownames(beta_matrix)
+
+top_10_words_per_topic <- beta_matrix |>
+  pivot_longer(cols = c(1:final_k), 
+               names_to = "topic", 
+               values_to = "beta") |>
+  group_by(topic) |>
+  slice_max(beta, 
+            n = 10, 
+            with_ties = FALSE) |>
+  ungroup()
+
+top_10_words_per_topic
+```
+
+
+```{r}
+top_10_films_per_topic <- doc_assignments |>
+  pivot_longer(cols = starts_with("topic"), 
+               names_to = "topic", 
+               values_to = "gamma") |>
+  group_by(topic) |>
+  slice_max(gamma, 
+            n = 10, 
+            with_ties = FALSE) |>
+  ungroup()
+
+top_10_films_per_topic |> select(c(document, topic, film_plot))
+```
+
+```{r}
+ggplot(doc_assignments |>
+         pivot_longer(cols = starts_with("topic"), 
+                      names_to = "topic", 
+                      values_to = "probability"), 
+       aes(x = topic, 
+           y = probability)) + 
+  geom_boxplot()
+```
+
+
+```{r}
+top_20_words_per_topic <- beta_matrix |>
+  pivot_longer(cols = c(1:final_k), 
+               names_to = "topic", 
+               values_to = "beta") |>
+  group_by(topic) |>
+  slice_max(beta, 
+            n = 20, 
+            with_ties = FALSE) |>
+  ungroup()
+```
+
+
+Topic 1: Sports
+
+```{r}
+top_20_words_per_topic |> filter(topic == "topic1")
+```
+
+```{r}
+top_10_films_per_topic |> filter(topic == "topic1") |> head(5)
+```
+
+Moneyball: "biographical sports drama film[...] an account of the Oakland Athletics baseball team's 2002 season and their general manager Billy Beane's attempts to assemble a competitive team with half (or even a third) as much money as his rivals. Moneyball follows Beane and his deputy Peter Brand as they scout the major leagues for undervalued talent by taking a sophisticated sabermetric approach to scouting and analyzing players, triggering skepticism and resentment within the baseball community."
+
+The Sandlot: "a coming-of-age sports comedy film [...] It tells the story of a diverse group of young baseball players during Summer 1962."
+
+Rush: "biographical sports film[...] It is centred on the rivalry between two Formula One drivers, James Hunt and Niki Lauda, culminating in the 1976 Formula One season."
+
+The Fighter: "biographical sports drama film[...] The film centers on the lives of professional boxer Micky Ward (Wahlberg) and his older half-brother and former boxer Dicky Eklund (Bale)."
+
+Raging Bull: "biographical sports drama film[...] Robert De Niro stars as LaMotta, a former middleweight boxing champion whose turbulent personal life is beset by rage and jealousy."
+
+
+
+
+Topic 2: Politics & War
+
+```{r}
+top_20_words_per_topic |> filter(topic == "topic2")
+```
+
+```{r}
+top_10_films_per_topic |> filter(topic == "topic2") |> head(5)
+```
+
+In the Loop: "satirical dark comedy film[...] It is a spin-off from Iannucci's television series The Thick of It (2005–12), and satirises British–American politics, in particular the invasion of Iraq."
+
+The American President: "political romantic comedy drama film[...] It stars Michael Douglas as President Andrew Shepherd, a widower who pursues a romantic relationship with Sydney Ellen Wade (Annette Bening), an environmental lobbyist who has just moved to Washington, D.C."
+
+Inglourious Basterds: "black comedy film[...] The film tells an alternate history story of two converging plots to assassinate Nazi Germany's leadership at a Paris cinema—one through a British operation largely carried out by a team of Jewish American soldiers led by First Lieutenant Aldo Raine (Pitt), and another by French Jewish cinema proprietor Shosanna Dreyfus (Laurent) who seeks to avenge her murdered family. Both are pitted against Hans Landa (Waltz), an SS colonel with a fearsome reputation."
+
+Hotel Rwanda: "biographical historical drama film[...] The film depicts Rusesabagina's efforts to save the lives of his family and more than 1,500 other refugees by providing them with shelter in the besieged Hôtel des Mille Collines during the Rwandan genocide, which occurred during the spring of 1994.[5] Hotel Rwanda explores genocide, political corruption, and the repercussions of violence."
+
+War Horse: "war drama[...] Set before and during World War I, its plot follows Joey, a bay Irish Hunter horse raised by English teenager Albert as he is bought by the British Army, leading him to encounter various people throughout Europe, in the midst of the war and its tragedies."
+
+
+
+
+
+
+Topic 3: Murder
+
+```{r}
+top_20_words_per_topic |> filter(topic == "topic3")
+```
+
+```{r}
+top_10_films_per_topic |> filter(topic == "topic3") |> head(5)
+```
+
+Memento: "neo-noir psychological thriller film[...] the film follows Leonard Shelby (Pearce), a man who has anterograde amnesia, resulting in the inability to form new long-term memories. He uses an elaborate system of photos, notes, and tattoos in an attempt to uncover the perpetrator who killed his wife and caused him to sustain the condition."
+
+Arsenic and Old Lace: "screwball black comedy crime film"
+
+Reservoir Dogs: "heist film[...] diamond thieves whose heist of a jewelry store goes terribly wrong."
+
+Lost Highway: "surrealist neo-noir horror film[...] It follows a man who receives unmarked VHS tapes showing footage of his home before he is abruptly arrested for his wife's murder, at which point he mysteriously disappears and is replaced by a young man leading a different life."
+
+Mr. Brooks: "psychological thriller film[...] The film follows the eponymous character, a celebrated Portland businessman and serial killer (Costner) who is forced to take on a protégé (Cook) after being blackmailed, and has to contend with his bloodthirsty alter ego (Hurt) who convinces him to indulge his "habit". His life grows even more complicated when a driven police officer (Moore) reopens the investigation into his murders."
+
+
+
+
+
+
+Topic 4: Transportation disasters
+
+```{r}
+top_20_words_per_topic |> filter(topic == "topic4")
+```
+
+```{r}
+top_10_films_per_topic |> filter(topic == "topic4") |> head(5)
+```
+
+The Hunt for Red October: "submarine spy thriller film[...] The story is set during the late Cold War era and involves a rogue Soviet naval captain who wishes to defect to the United States with his officers and the Soviet Navy's newest and most advanced ballistic missile submarine, a fictional improvement on the Soviet Typhoon-class submarine. A CIA analyst correctly deduces his motive and must prove his theory before a violent confrontation between the Soviet Red Fleet and the United States Navy spirals out of control."
+
+The Martian: "epic science fiction survival film[...] The film depicts an astronaut's struggle to survive on Mars after being left behind and NASA's efforts to return him to Earth."
+
+Airplane!: "comedy film[...] It is a parody of the disaster film genre, particularly the 1957 Paramount film Zero Hour!, from which it borrows the plot, central characters, and some dialogue. It also draws many elements from Airport 1975 and other films in the Airport series."
+
+Lost in Space: "science fiction action-adventure film[...] The film focuses on the Robinson family, who undertake a voyage to a nearby star system to begin large-scale emigration from a soon-to-be uninhabitable Earth, but are thrown off course by a saboteur and must try to find their way home."
+
+Sphere: "science fiction psychological thriller film[...] The film centers on a large mysterious underwater object discovered by Navy divers."
+
+
+
+
+
+
+Topic 5: action?
+
+```{r}
+top_20_words_per_topic |> filter(topic == "topic5")
+```
+
+```{r}
+top_10_films_per_topic |> filter(topic == "topic5") |> head(5)
+```
+
+
+Broken Arrow: "action film[...] The plot follows the theft of two American nuclear weapons, and the attempts of U.S. military authorities to recover them."
+
+Tenet: "science fiction spy film[...] The film follows a CIA officer who is recruited into a secret organization, tasked with tracing the origin of objects that are traveling backward through time and their connection to an attack by the future."
+
+The Three Musketeers: "action-adventure comedy film[...] It recounts the adventures of d'Artagnan on his quest to join the three title characters in becoming a musketeer."
+
+Ninja Assassin: "martial arts film[...] It stars Rain as a disillusioned assassin from a modern-day ninja clan, looking for retribution against his former mentor, played by Sho Kosugi."
+
+The Boxtrolls: "stop-motion animated steampunk fantasy comedy film[...] Set in the fictional European country of Norvenia, the film tells the story of Eggs (Wright), a human boy raised by Boxtrolls—subterranean trolls who wear cardboard boxes—as he attempts to save them from being exterminated."
+
+Flash Gordon:	"space opera superhero film[...] The film follows star football quarterback Flash Gordon (Jones) and his allies Dale Arden (Anderson) and Hans Zarkov (Topol) as they unite the warring factions of the planet Mongo against the oppression of Ming the Merciless (von Sydow), who is intent on destroying Earth."
+
+The Losers: "action comedy film"
+
+Next: "science fiction action thriller film[...] The film tells the story of Cris Johnson, a small-time magician based in Las Vegas, who has limited precognition. His ability allows him to see into the very immediate future. His gift not only makes him a target of a highly motivated and heavily armed group of terrorists, but also puts him in the crosshairs of the FBI who want to recruit him to oppose those terrorists instead."
+
+I Am Number Four: "American science fiction action film[...] The film follows a teenage alien on Earth fleeing other aliens who are hunting him down."
+
+Willow: "fantasy adventure film[...] Davis portrays aspiring magician Willow Ufgood, who teams up with disaffected warrior Madmartigan (Kilmer) to protect young baby princess Elora Danan from evil queen Bavmorda (Marsh)."
+
+
+
+
+
+Topic 6: Money and Drugs
+
+```{r}
+top_20_words_per_topic |> filter(topic == "topic6")
+```
+
+```{r}
+top_10_films_per_topic |> filter(topic == "topic6") |> head(5)
+```
+
+A Most Violent Year: "crime drama film[...] It stars Oscar Isaac as a fuel supplier who tries to adhere to his own moral compass amid the rampant violence, corruption and decay that threaten his family and business."
+
+Dallas Buyers Club: "biographical drama film[...] The film tells the story of Ron Woodroof (Matthew McConaughey), a cowboy diagnosed with AIDS in the mid-1980s, a time when both the cause and the treatment of HIV/AIDS were poorly understood and its sufferers subject to stigma. As part of an ongoing experimental AIDS treatment movement, Woodroof smuggles unapproved pharmaceutical drugs into Texas to treat his symptoms. Here, he distributes them to fellow people with AIDS by establishing the "Dallas Buyers Club", all the while facing opposition from the Food and Drug Administration (FDA)."
+
+Glengarry Glen Ross: "drama film[...] The film depicts two days in the lives of four real-estate salesmen and their increasing desperation when the corporate office sends a motivational trainer with the threat that all but the top two salesmen will be fired within one week."
+
+Philadelphia: "legal drama film[...] Filmed on location in its namesake city, it tells the story of attorney Andrew Beckett (Hanks) who comes to ask a personal injury attorney, Joe Miller (Washington), to help him sue his former law firm, who fired him after discovering he was gay and that he had AIDS."
+
+Limitless: "science fiction thriller film[...] It follows Edward Morra, a struggling writer who is introduced to a drug called NZT-48 that greatly enhances his brain function, which helps him improve his lifestyle."
+
+
+
+
+Topic 7: Unsure, possibly also non-violent crime?
+
+```{r}
+top_20_words_per_topic |> filter(topic == "topic7")
+```
+
+```{r}
+top_10_films_per_topic |> filter(topic == "topic7") |> head(5)
+```
+
+The Insider: "biographical thriller film[...] A fictionalized account of a true story, it centers on the controversial 60 Minutes segment about Jeffrey Wigand, a whistleblower in the tobacco industry,[3] covering his and CBS producer Lowell Bergman's struggles as they defend his testimony against efforts to discredit and suppress it by CBS and Wigand's former employer."
+
+Pi: "conceptual psychological thriller film[...] The story focuses on a mathematician with an obsession to find underlying complete order in the real world and contrasting two seemingly irreconcilable entities: the imperfect irrationality of humanity and the rigor and regularity of mathematics, specifically number theory.[7] The film explores themes of religion, mysticism, and the relationship of the universe to mathematics."
+
+Inception: "science fiction heist film[...] a professional thief who steals information by infiltrating his targets' subconscious. He is offered a chance to have his criminal history erased as payment for implanting an idea into a target's subconscious."
+
+Ed Wood: "biographical film[...] The film concerns the period in Wood's life when he made his best-known films as well as his relationship with actor Bela Lugosi"
+
+Hackers: "crime thriller film[...] The film follows a group of high school hackers and their involvement in an attempted theft."
+
+
+
+
+Topic 8: Magic
+
+```{r}
+top_20_words_per_topic |> filter(topic == "topic8")
+```
+
+```{r}
+top_10_films_per_topic |> filter(topic == "topic8") |> head(5)
+```
+
+Legend: "epic dark fantasy adventure film[...] The film revolves around Jack, a pure being[N 1] who must stop the Lord of Darkness who plots to cover the world with eternal night."
+
+The Big Blue: "drama film[...] Inspired by the Cinéma du look movement, the film is a heavily fictionalized and dramatized story of the friendship and sporting rivalry between two leading contemporary champion free divers in the 20th century: Jacques Mayol (played by Jean-Marc Barr) and Enzo Maiorca (renamed "Enzo Molinari" and played by Jean Reno), and Mayol's fictionalized relationship with his girlfriend Johana Baker (played by Rosanna Arquette)."
+
+Labyrinth: "musical fantasy film[...] follows Sarah's journeys through a maze to save her baby brother from the Goblin King."
+
+Coraline: "stop motion animated dark fantasy[...] The film tells the story of a young girl named Coraline Jones (Fanning) who discovers an idealized alternate universe behind a secret door in her new home, unaware that it contains something dark and sinister."
+
+ParaNorman: "independent stop-motion animated comedy horror film[...] In the film, Norman Babcock (Smit-McPhee), a young boy who can communicate with ghosts, is given the task of ending a 300-year-old witch's curse on his Massachusetts town."
+
+
+
+
+
+Topic 9: Religion & Death
+
+```{r}
+top_20_words_per_topic |> filter(topic == "topic9")
+```
+
+```{r}
+top_10_films_per_topic |> filter(topic == "topic9") |> head(5)
+```
+
+
+Dogma: "fantasy comedy film[...] The story revolves around two fallen angels who plan to employ an alleged loophole in Catholic dogma to return to Heaven after being cast out by God, but as existence is founded on the principle that God is infallible, their success would prove God wrong, thus undoing all creation. The last descendant of Jesus Christ and two prophets are sent by the angel Metatron to stop them."
+
+Queen of the Damned: "horror film[...] The film finds the vampire Lestat de Lioncourt (Townsend) awakening in the modern world and becoming a famous singer in a nu metal band, while the ancient progenitor of all vampires, Akasha (Aaliyah), also awakens and seeks him out."
+
+Year One: "adventure comedy film[...] A parody on the book of Genesis, the plot follows two Stone Age tribesmen who travel to the Bronze Age city of Sodom to save their love interests after being banished from their tribe. Problems quickly emerge during their journey, as they encounter several biblical figures along the way."
+
+Coco: "animated fantasy film[...] It follows a 12-year-old boy in Mexico named Miguel (Gonzalez) who is accidentally transported to the Land of the Dead, where he seeks the help of his deceased musician great-great-grandfather to return him to his family and reverse their ban on music."
+
+The Cable Guy: "black comedy psychological thriller[...] It stars Jim Carrey as an eccentric cable installer who intrudes on the life of a customer (Matthew Broderick)."
+
+
+
+
+
+
+Topic 10: Other
+
+```{r}
+top_20_words_per_topic |> filter(topic == "topic10")
+```
+
+```{r}
+top_10_films_per_topic |> filter(topic == "topic10") |> head(5)
+```
+
+
+
+Topic 11: Teenagers
+
+```{r}
+top_20_words_per_topic |> filter(topic == "topic11")
+```
+
+```{r}
+top_10_films_per_topic |> filter(topic == "topic11") |> head(5)
+```
+
+Bad Teacher: "comedy film[...] the film tells the story of a middle school teacher who hates her job, her students, and her co-workers, but returns to teaching after her wealthy fiancé breaks up with her."
+
+Dead Poets Society: "coming-of-age film[...] is set in 1959 at a fictional boarding school called Welton Academy, and focuses around a select group of boys, who over time take several pieces of advice from their English teacher, John Keating (Williams)."
+
+The Breakfast Club: "coming-of-age comedy-drama film[...] The film tells the story of five teenagers from different high school cliques who serve a Saturday detention overseen by their authoritarian vice principal."
+
+American Beauty: "black comedy and psychological drama film[...] Kevin Spacey stars as Lester Burnham, an advertising executive who experiences a midlife crisis after becoming infatuated with his daughter’s teenage best friend, played by Mena Suvari. Annette Bening stars as Lester's materialistic wife, Carolyn, and Thora Birch plays their insecure daughter, Jane."
+
+As Good as It Gets: "romantic comedy film[...] It stars Jack Nicholson as a misanthropic, bigoted and obsessive–compulsive novelist, Helen Hunt as a single mother with a chronically ill son, and Greg Kinnear as a gay artist."
+
+
+
+
+
+
+
+## Ten Topics
+
+```{r}
+final_k <- 10
+
+set.seed(6844780) # from random.org
+mod_final <- textmodel_lda(dtm, k = final_k)
+
+gamma_matrix <- rownames_to_column(as.data.frame(mod_final$theta))
+
+doc_assignments <- data.frame(
+  document = gamma_matrix$rowname, 
+  primary_topic = seededlda::topics(mod_final)
+)
+
+doc_assignments <- left_join(doc_assignments, 
+                             film_wiki_plots,
+                             by=join_by(document == primaryTitle))
+
+doc_assignments <- left_join(doc_assignments, 
+                             gamma_matrix, 
+                             by = join_by(document == rowname))
+```
+
+```{r}
+table(doc_assignments$primary_topic)
+```
+
+
+
+```{r}
+beta_matrix <- as.data.frame(t(mod_final$phi))
+beta_matrix$word <- rownames(beta_matrix)
+
+top_10_words_per_topic <- beta_matrix |>
+  pivot_longer(cols = c(1:final_k), 
+               names_to = "topic", 
+               values_to = "beta") |>
+  group_by(topic) |>
+  slice_max(beta, 
+            n = 10, 
+            with_ties = FALSE) |>
+  ungroup()
+
+top_10_words_per_topic
+```
+
+
+```{r}
+top_10_films_per_topic <- doc_assignments |>
+  pivot_longer(cols = starts_with("topic"), 
+               names_to = "topic", 
+               values_to = "gamma") |>
+  group_by(topic) |>
+  slice_max(gamma, 
+            n = 10, 
+            with_ties = FALSE) |>
+  ungroup()
+
+top_10_films_per_topic |> select(c(document, topic, film_plot))
+```
+
+```{r}
+ggplot(doc_assignments |>
+         pivot_longer(cols = starts_with("topic"), 
+                      names_to = "topic", 
+                      values_to = "probability"), 
+       aes(x = topic, 
+           y = probability)) + 
+  geom_boxplot()
+```
+
+
+```{r}
+top_20_words_per_topic <- beta_matrix |>
+  pivot_longer(cols = c(1:final_k), 
+               names_to = "topic", 
+               values_to = "beta") |>
+  group_by(topic) |>
+  slice_max(beta, 
+            n = 20, 
+            with_ties = FALSE) |>
+  ungroup()
+```
+
+
+
+Topic 1: Teenagers
+
+```{r}
+top_20_words_per_topic |> filter(topic == "topic1")
+```
+
+```{r}
+top_10_films_per_topic |> filter(topic == "topic1") |> head(5)
+```
+
+The Breakfast Club: "coming-of-age comedy-drama film[...] The film tells the story of five teenagers from different high school cliques who serve a Saturday detention overseen by their authoritarian vice principal."
+
+Dead Poets Society: "coming-of-age film[...] is set in 1959 at a fictional boarding school called Welton Academy, and focuses around a select group of boys, who over time take several pieces of advice from their English teacher, John Keating (Williams)."
+
+Boyhood: "epic coming-of-age drama film[...] Filmed over a 12-year period, Boyhood depicts the childhood and adolescence of Mason Evans Jr. (Coltrane) from ages six to eighteen as he grows up in Texas with divorced parents (Arquette and Hawke). Richard Linklater's daughter Lorelei plays Mason's sister, Samantha."
+
+Precious: "drama film[...] It marked the acting debut of Sidibe, who portrays a young woman struggling against poverty and abuse."
+
+The Blind Side: "biographical sports drama film[...] the film tells the story of Michael Oher, a football offensive lineman who overcame an impoverished upbringing to play in the National Football League (NFL) with the help of Leigh Anne and Sean Tuohy."
+
+
+
+
+Topic 2: Toxic relationships?
+
+```{r}
+top_20_words_per_topic |> filter(topic == "topic2")
+```
+
+```{r}
+top_10_films_per_topic |> filter(topic == "topic2") |> head(5)
+```
+
+Chasing Amy: "romantic comedy-drama[...] the film is about a male comic artist (Affleck) who falls in love with a lesbian (Adams), to the displeasure of his best friend (Lee)."
+
+The Cable Guy: "black comedy psychological thriller[...] It stars Jim Carrey as an eccentric cable installer who intrudes on the life of a customer (Matthew Broderick)."
+
+As Good as It Gets: "romantic comedy film[...] It stars Jack Nicholson as a misanthropic, bigoted and obsessive–compulsive novelist, Helen Hunt as a single mother with a chronically ill son, and Greg Kinnear as a gay artist."
+
+The Beach: "psychological thriller film[...] The plot centers on a young American backpacker and a French couple who discover a colony of people living on an uninhabited island and contend with the local dangers there."
+
+Mrs Brown: "historical drama film[...] The story concerns a recently widowed Queen Victoria and her relationship with a Scottish servant, John Brown, a trusted servant of her deceased husband, and the subsequent uproar it provoked. Brown had served Victoria's Prince Consort, Prince Albert; Victoria's Household thought Brown might help the Queen who had remained in mourning since the Prince Consort's death in 1861."
+
+
+
+
+
+
+Topic 3: Sea or space travel
+
+```{r}
+top_20_words_per_topic |> filter(topic == "topic3")
+```
+
+```{r}
+top_10_films_per_topic |> filter(topic == "topic3") |> head(5)
+```
+
+Broken Arrow: "action film[...] The plot follows the theft of two American nuclear weapons, and the attempts of U.S. military authorities to recover them."
+
+The Hunt for Red October: "submarine spy thriller film[...] The story is set during the late Cold War era and involves a rogue Soviet naval captain who wishes to defect to the United States with his officers and the Soviet Navy's newest and most advanced ballistic missile submarine, a fictional improvement on the Soviet Typhoon-class submarine. A CIA analyst correctly deduces his motive and must prove his theory before a violent confrontation between the Soviet Red Fleet and the United States Navy spirals out of control."
+
+Lost in Space: "science fiction action-adventure film[...] The film focuses on the Robinson family, who undertake a voyage to a nearby star system to begin large-scale emigration from a soon-to-be uninhabitable Earth, but are thrown off course by a saboteur and must try to find their way home."
+
+The Martian: "epic science fiction survival film[...] The film depicts an astronaut's struggle to survive on Mars after being left behind and NASA's efforts to return him to Earth."
+
+Master and Commander: "epic period war-drama film[...]"
+
+
+
+
+
+Topic 4: Sports
+
+```{r}
+top_20_words_per_topic |> filter(topic == "topic4")
+```
+
+```{r}
+top_10_films_per_topic |> filter(topic == "topic4") |> head(5)
+```
+
+
+Moneyball: "biographical sports drama film[...] an account of the Oakland Athletics baseball team's 2002 season and their general manager Billy Beane's attempts to assemble a competitive team with half (or even a third) as much money as his rivals. Moneyball follows Beane and his deputy Peter Brand as they scout the major leagues for undervalued talent by taking a sophisticated sabermetric approach to scouting and analyzing players, triggering skepticism and resentment within the baseball community."
+
+The Sandlot: "a coming-of-age sports comedy film [...] It tells the story of a diverse group of young baseball players during Summer 1962."
+
+The Fighter: "biographical sports drama film[...] The film centers on the lives of professional boxer Micky Ward (Wahlberg) and his older half-brother and former boxer Dicky Eklund (Bale)."
+
+Rush: "biographical sports film[...] It is centred on the rivalry between two Formula One drivers, James Hunt and Niki Lauda, culminating in the 1976 Formula One season."
+
+White Christmas: "Christmas musical film[...]"
+
+
+
+
+
+
+
+
+Topic 5: Spirits?
+
+```{r}
+top_20_words_per_topic |> filter(topic == "topic5")
+```
+
+```{r}
+top_10_films_per_topic |> filter(topic == "topic5") |> head(5)
+```
+
+Legend: "epic dark fantasy adventure film[...] The film revolves around Jack, a pure being[N 1] who must stop the Lord of Darkness who plots to cover the world with eternal night."
+
+Constantine: "superhero horror film[...] The film stars Keanu Reeves as John Constantine, a cynical exorcist with the ability to perceive and communicate with half-angels and half-demons in their true forms and to travel between Earth and Hell."
+
+Dogma: "fantasy comedy film[...] The story revolves around two fallen angels who plan to employ an alleged loophole in Catholic dogma to return to Heaven after being cast out by God, but as existence is founded on the principle that God is infallible, their success would prove God wrong, thus undoing all creation. The last descendant of Jesus Christ and two prophets are sent by the angel Metatron to stop them."
+
+The Big Blue: "drama film[...] Inspired by the Cinéma du look movement, the film is a heavily fictionalized and dramatized story of the friendship and sporting rivalry between two leading contemporary champion free divers in the 20th century: Jacques Mayol (played by Jean-Marc Barr) and Enzo Maiorca (renamed "Enzo Molinari" and played by Jean Reno), and Mayol's fictionalized relationship with his girlfriend Johana Baker (played by Rosanna Arquette)."
+
+ParaNorman: "independent stop-motion animated comedy horror film[...] In the film, Norman Babcock (Smit-McPhee), a young boy who can communicate with ghosts, is given the task of ending a 300-year-old witch's curse on his Massachusetts town."
+
+
+
+Topic 6: Crime? Undercover? Spying?
+
+```{r}
+top_20_words_per_topic |> filter(topic == "topic6")
+```
+
+```{r}
+top_10_films_per_topic |> filter(topic == "topic6") |> head(5)
+```
+
+
+Reservoir Dogs: "heist film[...] diamond thieves whose heist of a jewelry store goes terribly wrong."
+
+Jackie Brown: "crime film[...] In the film, Jackie Brown (Grier), a flight attendant, becomes embroiled in a battle to smuggle money between the United States and Mexico."
+
+BlacKkKlansman: "biographical crime film[...] the first African-American detective in the Colorado Springs Police Department, who sets out to infiltrate and expose the local Ku Klux Klan chapter.
+
+Tinker Tailor Soldier Spy: "Cold War spy film[...] It is set in London in the early 1970s and follows the hunt for a Soviet double agent at the top of the British secret service."
+
+Training Day: "crime thriller film[...] two LAPD narcotics officers followed over a 24-hour period in the gang-ridden neighborhoods of Westlake, Echo Park, and South Central Los Angeles."
+
+
+
+
+Topic 7: Magic/superheroes/heroism
+
+```{r}
+top_20_words_per_topic |> filter(topic == "topic7")
+```
+
+```{r}
+top_10_films_per_topic |> filter(topic == "topic7") |> head(5)
+```
+
+
+
+Willow: "fantasy adventure film[...] Davis portrays aspiring magician Willow Ufgood, who teams up with disaffected warrior Madmartigan (Kilmer) to protect young baby princess Elora Danan from evil queen Bavmorda (Marsh)."
+
+Inception: "science fiction heist film[...] a professional thief who steals information by infiltrating his targets' subconscious. He is offered a chance to have his criminal history erased as payment for implanting an idea into a target's subconscious."
+
+TMNT: "animated superhero film[...] In the film, after having grown apart following the final defeat of their arch-enemy, the Shredder, the four Turtles — Leonardo, Raphael, Donatello, and Michelangelo (voiced respectively by James Arnold Taylor, Nolan North, Mitchell Whitfield, and Mikey Kelley) — are set to reunite and overcome their faults to save the world from evil ancient creatures."
+
+Megamind: "animated superhero comedy film[...] It tells the story of Megamind (Ferrell), a highly intelligent extraterrestrial supervillain. After defeating his long-time nemesis Metro Man (Pitt), Megamind creates a new superhero (Hill) to fight, but must act to save the city when his creation becomes evil."
+
+Year One: "adventure comedy film[...] A parody on the book of Genesis, the plot follows two Stone Age tribesmen who travel to the Bronze Age city of Sodom to save their love interests after being banished from their tribe. Problems quickly emerge during their journey, as they encounter several biblical figures along the way."
+
+
+
+
+Topic 8: idk... life and death?
+
+```{r}
+top_20_words_per_topic |> filter(topic == "topic8")
+```
+
+```{r}
+top_10_films_per_topic |> filter(topic == "topic8") |> head(5)
+```
+
+Crash: "psychological erotic thriller film[...] it follows a film producer who, after surviving a car crash, becomes involved with a group of symphorophiliacs who are aroused by car crashes and tries to rekindle his sexual relationship with his wife."
+
+Belle: "period drama film[...] The fictionalised story centres on Dido's relationship with an aspiring lawyer; it is set at a time of legal significance, as a court case is heard on what became known as the Zong massacre, when slaves were thrown overboard from a slave ship and the owner filed with his insurance company for the losses. Lord Mansfield ruled on this case in England's Court of King's Bench in 1786, in a decision seen to contribute to the Slave Trade Act 1807."
+
+Even Cowgirls Get the Blues: "romantic comedy-drama Western film[...]"
+
+Coco: "animated fantasy film[...] It follows a 12-year-old boy in Mexico named Miguel (Gonzalez) who is accidentally transported to the Land of the Dead, where he seeks the help of his deceased musician great-great-grandfather to return him to his family and reverse their ban on music."
+
+Titanic: "historical romance film[...] it is based on accounts of the sinking of RMS Titanic in 1912. Leonardo DiCaprio and Kate Winslet star as members of different social classes who fall in love during the ship's ill-fated maiden voyage."
+
+
+
+
+
+
+Topic 9: Business? Nonviolent crime?
+
+```{r}
+top_20_words_per_topic |> filter(topic == "topic9")
+```
+
+```{r}
+top_10_films_per_topic |> filter(topic == "topic9") |> head(5)
+```
+
+The Insider: "biographical thriller film[...] A fictionalized account of a true story, it centers on the controversial 60 Minutes segment about Jeffrey Wigand, a whistleblower in the tobacco industry,[3] covering his and CBS producer Lowell Bergman's struggles as they defend his testimony against efforts to discredit and suppress it by CBS and Wigand's former employer."
+
+The American President: "political romantic comedy drama film[...] It stars Michael Douglas as President Andrew Shepherd, a widower who pursues a romantic relationship with Sydney Ellen Wade (Annette Bening), an environmental lobbyist who has just moved to Washington, D.C."
+
+Hackers: "crime thriller film[...] The film follows a group of high school hackers and their involvement in an attempted theft."
+
+The Social Network: "biographical drama film[...] the film portrays the founding of the social networking website Facebook."
+
+A Most Violent Year: "crime drama film[...] It stars Oscar Isaac as a fuel supplier who tries to adhere to his own moral compass amid the rampant violence, corruption and decay that threaten his family and business."
+
+
+
+
+
+Topic 10: Other
+
+```{r}
+top_20_words_per_topic |> filter(topic == "topic10")
+```
+
+```{r}
+top_10_films_per_topic |> filter(topic == "topic10") |> head(5)
+```
+
+
+
+
+
+
+
+
+
+
+## Comparing the Numbers
+
+
+Eight Topics
+1. Sports & Coming of Age
+2. Sex
+3. Vehicles
+4. Magic & Superheroes
+5. Murder
+6. Politics & Journalism
+7. Drugs & Financial Crime
+8. Other
+
+Eleven Topics
+1. Sports
+2. Politics & War
+3. Murder
+4. Transportation disasters
+5. Action
+6. Money and Drugs
+7. Non-violent crime
+8. Magic
+9. Religion & Death
+10. Other
+11. Teenagers
+
+Ten Topics
+1. Teenagers
+2. Toxic relationships
+3. Sea or space travel
+4. Sports
+5. Spirits
+6. Crime/Undercover/Spying
+7. Magic/Superheroes/Heroism
+8. IDK
+9. Business/Non-violent crime
+10. Other
+
+
+Let's go with 8 topics as it seems the most interpretable.
+
+
+```{r}
+final_k <- 8
+
+set.seed(6844780) # from random.org
+mod_final <- textmodel_lda(dtm, k = final_k)
+
+gamma_matrix <- rownames_to_column(as.data.frame(mod_final$theta))
+
+doc_assignments <- data.frame(
+  document = gamma_matrix$rowname, 
+  primary_topic = seededlda::topics(mod_final)
+)
+
+doc_assignments <- left_join(doc_assignments, 
+                             film_wiki_plots,
+                             by=join_by(document == primaryTitle))
+
+doc_assignments <- left_join(doc_assignments, 
+                             gamma_matrix, 
+                             by = join_by(document == rowname))
+```
+
+```{r}
+beta_matrix <- as.data.frame(t(mod_final$phi))
+beta_matrix$word <- rownames(beta_matrix)
+
+top_10_words_per_topic <- beta_matrix |>
+  pivot_longer(cols = c(1:final_k), 
+               names_to = "topic", 
+               values_to = "beta") |>
+  group_by(topic) |>
+  slice_max(beta, 
+            n = 10, 
+            with_ties = FALSE) |>
+  ungroup()
+
+top_10_words_per_topic
+```
+
+
+
+```{r}
+film_topics <- doc_assignments |>
+  rename(primaryTitle = document) |>
+  select(primaryTitle, 
+         fic_pop_label, 
+         startYear, 
+         numVotes, 
+         total_fics, 
+         fanfic_popularity, 
+         topic1, 
+         topic2, 
+         topic3, 
+         topic4, 
+         topic5, 
+         topic6, 
+         topic7, 
+         topic8) |>
+  pivot_longer(
+    cols = starts_with("topic"), 
+    names_to = "topic", 
+    values_to = "probability"
+  ) |>
+  mutate(topic = case_when(
+    topic == "topic1" ~ "Sports & Coming of Age", 
+    topic == "topic2" ~ "Sex", 
+    topic == "topic3" ~ "Vehicles", 
+    topic == "topic4" ~ "Magic & Superheroes", 
+    topic == "topic5" ~ "Murder", 
+    topic == "topic6" ~ "Politics & Journalism", 
+    topic == "topic7" ~ "Drugs & Financial Crime", 
+    topic == "topic8" ~ "Other"
+  ), 
+  fic_pop_label = case_when(
+    fic_pop_label == "low" ~ "Low", 
+    fic_pop_label == "high" ~ "High"
+  ))
+  
+```
+
+
+
+
+
+
+
+
+
+
+```{r, fig.width = 10, fig.height = 5}
+ggplot(film_topics, 
+       aes(y = probability, 
+           x = fic_pop_label, 
+           color = fic_pop_label, 
+           fill = fic_pop_label)) + 
+  facet_wrap(~topic, 
+             ncol = 4) +
+  geom_crossbar(stat = "summary", 
+                fun = "mean", 
+                linewidth = 0.5,
+                show.legend = FALSE) +
+  geom_jitter(alpha = 0.25, 
+              show.legend = FALSE, 
+              width = 0.25, 
+              height = 0) + 
+  labs(x = "Fanfiction Representation", 
+       y = "Probability", 
+       title = "Topic Probabilities Between Films with High and Low Representation on AO3") + 
+  theme_bw() +
+  scale_color_manual(values = rgb(red = c(27, 217), 
+                                  green = c(158, 95), 
+                                  blue = c(119,2), 
+                                  alpha = 100, 
+                                  maxColorValue = 255))
+# colors from RColorBrewer
+ #1B9E77
+ #D95F02
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
